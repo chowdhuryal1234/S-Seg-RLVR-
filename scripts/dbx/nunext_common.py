@@ -64,7 +64,15 @@ GRPO_ARMS = {"grpo": {"delta": 0.0, "fgas_decay": 1.0},
              # Rollouts sampled with the end-token bias that removed early stopping (-2), so the signal is
              # about missed nuclei inside the image and mask quality, not about where to stop.
              "box-pq-endbias": {"delta": 0.02, "fgas_decay": 1.0, "capped_matching": True, "pq_weight": 1.0,
-                                "rollout_end_bias": -2.0}}
+                                "rollout_end_bias": -2.0},
+             # Round 4: rollouts at T = 0.7 (one sample P 0.83 / R 0.81, close to greedy; nuclei in >= 2 of 8
+             # samples R 0.90) and per-nucleus credit: matched nuclei +alpha * box IoU, false positives -alpha.
+             "box-t07-pqf2": {"delta": 0.02, "fgas_decay": 1.0, "capped_matching": True, "reward_beta": 2.0,
+                              "pq_weight": 0.5, "temperature": 0.7},
+             "box-t07-pqf2-credit05": {"delta": 0.02, "fgas_decay": 1.0, "capped_matching": True, "reward_beta": 2.0,
+                                       "pq_weight": 0.5, "temperature": 0.7, "nucleus_credit": 0.5},
+             "box-t07-pqf2-credit1": {"delta": 0.02, "fgas_decay": 1.0, "capped_matching": True, "reward_beta": 2.0,
+                                      "pq_weight": 0.5, "temperature": 0.7, "nucleus_credit": 1.0}}
 # Box-token runs decode longer outputs (up to 214 nuclei x 4 tokens); smaller rollout micro-batches for memory.
 GRPO_BOX_SETTINGS = {"box_tokens": True, "max_new_tokens": 1536, "rollout_batch": 2}
 GRPO_CANARY = {"max_steps": 5, "prompts_per_step": 2, "train_limit": 16, "final_eval_limit": 16,

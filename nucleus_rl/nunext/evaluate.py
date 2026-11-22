@@ -56,21 +56,27 @@ def _single_view_record(row, ids, first_id, bins, stop_ids, radius, per_object):
     return record
 
 
-def tta_record(row, view_ids, first_id, bins, stop_ids, radius, per_object, merge_radius, min_votes):
-    """Merge the eight views' outputs of one image; invalid views contribute nothing."""
+def tta_record(row, view_ids, first_id, bins, stop_ids, radius, per_object, merge_radius, min_votes, views=None):
+    """Merge several outputs of one image; invalid outputs contribute nothing.
+
+    ``views`` gives the D4 view of each output (default: the eight views in order); K temperature samples
+    of the unrotated image are views (0,) * K. ``per_view`` keeps each output's own capped-matching counts.
+    """
     from nucleus_rl.nunext import tta
 
     size = float(row["width"])
-    per_view, valid_views, tokens = [], 0, 0
-    for view, ids in zip(tta.VIEWS, view_ids):
+    per_view, own_counts, valid_views, tokens = [], [], 0, 0
+    for view, ids in zip(views if views is not None else tta.VIEWS, view_ids):
         tokens += len(ids)
         parsed = parse_token_ids(ids, first_id, bins, stop_ids, per_object)
         if not parsed.valid:
             per_view.append([])
+            own_counts.append(_counts(match_points([], row["centroids"], radius, capped=True)))
             continue
         valid_views += 1
         objects = [tuple(v / (bins - 1) * size for v in group) for group in parsed.bins]
         per_view.append(tta.inverse_objects(objects, view, size))
+        own_counts.append(_counts(match_points([o[:2] for o in per_view[-1]], row["centroids"], radius, capped=True)))
     merged = tta.merge_views(per_view, merge_radius)
     points, boxes = tta.select(merged, min_votes, row["width"], row["height"])
     match = match_points(points, row["centroids"], radius)
@@ -78,7 +84,8 @@ def tta_record(row, view_ids, first_id, bins, stop_ids, radius, per_object, merg
               "tokens": tokens, "valid_views": valid_views, "pred": _rounded(points), **_counts(match),
               "capped": _counts(match_points(points, row["centroids"], radius, capped=True)),
               "salvaged": {**_counts(match), "points": len(points)},
-              "tta": {"points": _rounded([m["point"] for m in merged]), "votes": [m["votes"] for m in merged]}}
+              "tta": {"points": _rounded([m["point"] for m in merged]), "votes": [m["votes"] for m in merged]},
+              "per_view": own_counts}
     if per_object == 4:
         record["pred_boxes"] = _rounded(boxes or [])
         record["tta"]["sizes"] = _rounded([m["size"] for m in merged])
@@ -104,6 +111,10 @@ def summarize(records, rows, radius, started=None) -> dict:
                "salvaged_micro_recall": salvaged["micro_recall"]}
     if any("tta" in r for r in records):
         summary["tta_vote_sweep"] = vote_sweep(records, rows, radius)
+    if any("per_view" in r for r in records):
+        # A typical single output (pooled over every view or sample), to compare with the union (votes >= 1).
+        single = aggregate([Match(**c) for r in records for c in r.get("per_view", [])])
+        summary["single_output_capped"] = {k: single[k] for k in ("micro_precision", "micro_recall", "micro_f1")}
     if started is not None:
         summary["seconds"] = round(time.time() - started, 1)
     return summary
@@ -111,7 +122,8 @@ def summarize(records, rows, radius, started=None) -> dict:
 
 def evaluate(model, processor, rows, *, first_id, bins, image_size, radius, batch_size, max_new_tokens,
              output: Path | None = None, keep_predictions: bool = True, per_object: int = 2,
-             tta: str | None = None, merge_radius: float = 8.0, min_votes: int = 4, end_bias: float = 0.0) -> dict:
+             tta: str | None = None, merge_radius: float = 8.0, min_votes: int = 4, end_bias: float = 0.0,
+             samples: int = 1, temperature: float = 1.0) -> dict:
     """Under torchrun each rank scores rows[rank::world]; every rank returns the full summary, rank 0 writes."""
     from nucleus_rl.nunext import dist
     from nucleus_rl.nunext.modeling import end_ids, generate
@@ -119,23 +131,28 @@ def evaluate(model, processor, rows, *, first_id, bins, image_size, radius, batc
 
     if tta not in (None, "d4"):
         raise ValueError("tta must be None or 'd4'")
+    if not 1 <= samples <= 8 or (samples > 1 and tta):
+        raise ValueError("samples must be in 1..8 and cannot be combined with tta")
     started = time.time()
     stop_ids = end_ids(processor, model)
     model.eval()
     records = []
     shard = rows[dist.rank()::dist.world_size()]
     views = VIEWS if tta else (0,)
-    step = max(1, batch_size // len(views))   # batch_size counts generated sequences
+    per_image = len(views) * samples
+    step = max(1, batch_size // per_image)   # batch_size counts generated sequences
     for start in range(0, len(shard), step):
         chunk = shard[start:start + step]
         examples = [load_example(row, bins, view, image_size) for row in chunk for view in views]
-        sequences = generate(model, processor, [e["image"] for e in examples], do_sample=False,
-                             temperature=1.0, max_new_tokens=max_new_tokens, end_bias=end_bias)
+        # With samples > 1 every image is sampled ``samples`` times (outputs come image by image).
+        sequences = generate(model, processor, [e["image"] for e in examples], do_sample=samples > 1,
+                             temperature=temperature if samples > 1 else 1.0, max_new_tokens=max_new_tokens,
+                             end_bias=end_bias, num_return_sequences=samples)
         for index, row in enumerate(chunk):
-            own = sequences[index * len(views):(index + 1) * len(views)]
-            if tta:
+            own = sequences[index * per_image:(index + 1) * per_image]
+            if tta or samples > 1:
                 records.append(tta_record(row, own, first_id, bins, stop_ids, radius, per_object,
-                                          merge_radius, min_votes))
+                                          merge_radius, min_votes, views=views if tta else (0,) * samples))
             else:
                 records.append(_single_view_record(row, own[0], first_id, bins, stop_ids, radius, per_object))
     records = dist.gather_objects(records)
@@ -144,6 +161,9 @@ def evaluate(model, processor, rows, *, first_id, bins, image_size, radius, batc
     summary = summarize(records, rows, radius, started)
     if tta:
         summary.update({"tta": tta, "merge_radius": merge_radius, "min_votes": min_votes})
+    if samples > 1:
+        summary.update({"samples": samples, "temperature": temperature, "merge_radius": merge_radius,
+                        "min_votes": min_votes})
     if end_bias:
         summary["end_bias"] = end_bias
     summary["mean_tokens"] = round(sum(r["tokens"] for r in records) / max(len(records), 1), 1)
@@ -171,6 +191,9 @@ def main(argv=None):
     parser.add_argument("--tta", choices=["d4"], help="Decode all eight D4 views and merge them by voting")
     parser.add_argument("--merge-radius", type=float, default=8.0, help="TTA: px within which views' nuclei merge")
     parser.add_argument("--min-votes", type=int, default=4, help="TTA: views that must find a nucleus (1-8)")
+    parser.add_argument("--samples", type=int, default=1,
+                        help="Sample each image this many times (1-8) at --temperature and merge like TTA views")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature for --samples")
     parser.add_argument("--end-bias", type=float, default=0.0,
                         help="Added to the end tokens' logits while decoding; negative = stop later")
     args = parser.parse_args(argv)
@@ -187,7 +210,7 @@ def main(argv=None):
                        radius=args.radius, batch_size=args.batch_size, max_new_tokens=args.max_new_tokens,
                        output=Path(args.output), per_object=4 if args.box_tokens else 2,
                        tta=args.tta, merge_radius=args.merge_radius, min_votes=args.min_votes,
-                       end_bias=args.end_bias)
+                       end_bias=args.end_bias, samples=args.samples, temperature=args.temperature)
     if dist.is_main():
         print(json.dumps(summary, indent=2), flush=True)
     dist.teardown()

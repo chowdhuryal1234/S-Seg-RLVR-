@@ -45,14 +45,18 @@ dbx.configure_environment()
 import nunext_common as nx
 
 SFT_ARM = "nsft"                 # Key in runs/nunext-sft-latest.json written by notebook 11
-# Round 3 (box model): PQ through frozen SAM as the reward.
+# Round 4 (box model): rollouts at T = 0.7 and per-nucleus credit, reward 0.5 PQ + 0.5 F2.
+# Round 3 (box model, 2026-11-20) used ARMS ["box-pq", "box-pq-f2", "box-pq-endbias"]: PQ 0.638-0.649 vs 0.647;
+# the PQ reward made the model conservative. Notebook 17 then showed T = 1 rollouts are much worse than greedy
+# (one sample P 0.68 / R 0.76) although their union holds the missed nuclei, hence T = 0.7 and per-nucleus credit.
+# Round 3 description: PQ through frozen SAM as the reward.
 # Round 2 (box model, 2026-11-20) used ARMS ["box-f1-paper", "box-f1-capped", "box-f2-capped", "box-f2-capped-iou"]:
 # capped F1 up to +0.009 (F2, about what end-bias -2 gives without training), PQ unchanged (0.644-0.648 vs 0.647).
 # Round 1 (point model) used SFT_RUN ...nunext-sft-nsft-20261112-060031, ARMS ["grpo", "grpo-lvgf",
 # "grpo-lvgf-fgas"] and SETTINGS {}.
 SFT_RUN = "/Volumes/aistudio_dev_catalog/aios_segrlvr_dev/processed/segrlvr/runs/nunext-sft-nsft-box-20261113-085309"
 STAGES = ["canary", "main", "pq"]   # canary: 5 steps on the first arm; pq: SAM PQ of every finished main run
-ARMS = ["box-pq", "box-pq-f2", "box-pq-endbias"]
+ARMS = ["box-t07-pqf2", "box-t07-pqf2-credit05", "box-t07-pqf2-credit1"]
 SEEDS = [42, 43]                    # 3 arms x 2 seeds = 6 runs, one per GPU on 8xH100
 # Overrides of nx.GRPO_SETTINGS ({} for a point model). The SAM paths are only used by arms with pq_weight.
 SETTINGS = {**nx.GRPO_BOX_SETTINGS, "sam_checkpoint": str(dbx.ensure_sam()),

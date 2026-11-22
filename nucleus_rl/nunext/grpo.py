@@ -85,6 +85,27 @@ def keep_group(rewards: Sequence[float], delta: float) -> bool:
     return bool(std > 1e-8 and std >= delta)  # 1e-8: identical rewards can give a float-noise std
 
 
+def nucleus_credit(length: int, valid: bool, match, per_object: int, alpha: float,
+                   pred_boxes: Sequence | None = None, gt_boxes: Sequence | None = None) -> np.ndarray:
+    """Per-token bonus added to the sequence advantage: each nucleus is credited on its own tokens.
+
+    Nucleus n owns tokens per_object*n .. per_object*n + per_object - 1. A matched nucleus gets
+    +alpha * s (s = IoU of its predicted box with its reference box when both are given, else 1);
+    a false positive gets -alpha. The end token and invalid rollouts get 0. Unlike FGAS, the sign comes
+    from the nucleus itself, so one nucleus found in an otherwise poor rollout is still reinforced.
+    """
+    credit = np.zeros(length)
+    if not valid or not alpha:
+        return credit
+    if per_object * len(match.pred_is_tp) > length:
+        raise ValueError("More predicted nuclei than completion tokens")
+    score = {p: (box_iou(pred_boxes[p], gt_boxes[g]) if pred_boxes is not None and gt_boxes is not None else 1.0)
+             for p, g in match.pairs}
+    for index, is_tp in enumerate(match.pred_is_tp):
+        credit[per_object * index:per_object * (index + 1)] = alpha * (score[index] if is_tp else -1.0)
+    return credit
+
+
 def fgas_token_advantages(advantage: float, length: int, valid: bool, pred_is_tp: Sequence[bool],
                           decay: float, per_object: int = 2) -> np.ndarray:
     """Per-token advantages for one rollout of ``length`` tokens (paper Eq. 18).
@@ -139,6 +160,9 @@ def build_parser():
     p.add_argument("--sam-checkpoint", help="SAM2 checkpoint for the PQ reward")
     p.add_argument("--sam-config", default="configs/sam2.1/sam2.1_hiera_t.yaml")
     p.add_argument("--sam-negatives", type=int, default=4, help="PQ reward: nearest other centres as negative points")
+    p.add_argument("--nucleus-credit", type=float, default=0.0,
+                   help="Per-nucleus token bonus: +alpha * box IoU (1 for point models) for matched nuclei, "
+                        "-alpha for false positives, added to the sequence advantage (0 = off)")
     p.add_argument("--rollout-end-bias", type=float, default=0.0,
                    help="Added to the end tokens' logits while sampling rollouts (negative = longer outputs)")
     p.add_argument("--max-steps", type=int, default=500)
@@ -164,6 +188,8 @@ def validate(args):
         raise ValueError("Need --reward-beta > 0 and 0 <= --box-iou-weight < 1")
     if args.box_iou_weight and not args.box_tokens:
         raise ValueError("--box-iou-weight needs a box-token model (--box-tokens)")
+    if args.nucleus_credit < 0:
+        raise ValueError("--nucleus-credit must be >= 0")
     if not 0 <= args.pq_weight <= 1:
         raise ValueError("--pq-weight must be in [0, 1]")
     if args.pq_weight and not (args.box_tokens and args.sam_checkpoint):
@@ -227,13 +253,14 @@ def run(args):
             row = train[epoch_order(len(train), epoch, args.seed)[offset]]
             view = random.Random(args.seed * 7919 + exposure).randrange(8) if args.augmentation == "d4" else 0
             exposure += 1
-            example = load_example(row, args.bins, view, args.image_size, boxes=args.box_iou_weight > 0,
+            need_boxes = args.box_iou_weight > 0 or (args.nucleus_credit > 0 and args.box_tokens)
+            example = load_example(row, args.bins, view, args.image_size, boxes=need_boxes,
                                    arrays=args.pq_weight > 0)
             # Rewards compare against the augmented centroids, in the original pixel frame.
             target = {**row, "centroids": [list(p) for p in example["points"]]}
             if args.pq_weight:
                 target["pixels"], target["mask"] = example["pixels"], example["mask"]
-            if args.box_iou_weight:
+            if need_boxes:
                 target["boxes"] = [(max(0.0, x - w / 2), max(0.0, y - h / 2), min(float(row["width"]), x + w / 2),
                                     min(float(row["height"]), y + h / 2)) for x, y, w, h in example["objects"]]
             rows.append(target)
@@ -251,12 +278,14 @@ def run(args):
             scored = [score_completion(ids, row, first_id, args.bins, stop_ids, args.radius, per_object,
                                        args.capped_matching)
                       for ids in group]
-            rewards = []
+            rewards, rollout_boxes = [], []
             if segmenter is not None:
                 segmenter.set_image(row["pixels"])     # one image embedding for the whole group
             for parsed, points, match in scored:
                 pred_boxes = (bins_to_boxes(parsed.bins, row["width"], row["height"], args.bins)
-                              if (args.box_iou_weight or args.pq_weight) and parsed.valid else None)
+                              if (args.box_iou_weight or args.pq_weight or (args.nucleus_credit and args.box_tokens))
+                              and parsed.valid else None)
+                rollout_boxes.append(pred_boxes)
                 reward, mean_iou = rollout_reward(parsed.valid, match, args.reward_beta, args.box_iou_weight,
                                                   pred_boxes, row.get("boxes"))
                 if mean_iou is not None:
@@ -276,10 +305,16 @@ def run(args):
                 stats["fn"] += match.fn
             if not keep_group(rewards, args.delta):
                 stats["filtered_groups"] += 1
-                continue
-            advantages = group_advantages(rewards)
+                if not args.nucleus_credit:
+                    continue
+                # Equal rollout rewards say nothing about the sequence, but each nucleus is still right or wrong.
+                advantages = np.zeros(len(rewards))
+            else:
+                advantages = group_advantages(rewards)
             shaped = [fgas_token_advantages(a, len(ids), parsed.valid, match.pred_is_tp, args.fgas_decay, per_object)
-                      for a, ids, (parsed, _, match) in zip(advantages, group, scored)]
+                      + nucleus_credit(len(ids), parsed.valid, match, per_object, args.nucleus_credit,
+                                       boxes, row.get("boxes"))
+                      for a, ids, (parsed, _, match), boxes in zip(advantages, group, scored, rollout_boxes)]
             work.append((example, group, shaped))
         # ---- update
         kept = sum(len(group) for _, group, _ in work)

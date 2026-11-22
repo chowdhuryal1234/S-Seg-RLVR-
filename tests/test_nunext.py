@@ -676,6 +676,54 @@ class PqReward(unittest.TestCase):
         grpo.validate(args)
         self.assertEqual((args.sam_negatives, args.rollout_end_bias), (4, -2.0))
 
+
+@unittest.skipUnless(HAS_SCIPY, "scipy required")
+class SampleUnion(unittest.TestCase):
+    def test_samples_of_one_view_merge_into_a_union(self):
+        from nucleus_rl.nunext.evaluate import summarize, tta_record
+        bins, first, end = 256, 1000, 5000
+        row = {"id": "a", "width": 255, "height": 255, "centroids": [[10.0, 10.0], [100.0, 100.0], [200.0, 50.0]]}
+        token = lambda x, y: [first + int(x), first + int(y), first + 10, first + 10]   # bin k = k px here
+        samples = [token(10, 10) + [end],                              # finds nucleus 1
+                   token(10, 10) + token(100, 100) + [end],            # finds 1 and 2
+                   token(11, 10) + [end],                              # finds 1 again (merged)
+                   [first]]                                            # truncated
+        record = tta_record(row, samples, first, bins, [end], 12.0, 4, 8.0, 1, views=(0,) * 4)
+        self.assertEqual(record["valid_views"], 3)
+        self.assertEqual(sorted(record["tta"]["votes"]), [1, 3])
+        self.assertEqual((record["capped"]["tp"], record["capped"]["fn"]), (2, 1))   # union of all samples
+        self.assertEqual([c["tp"] for c in record["per_view"]], [1, 2, 1, 0])
+        summary = summarize([record], [row], 12.0)
+        self.assertAlmostEqual(summary["single_output_capped"]["micro_recall"], 4 / 12)
+        self.assertAlmostEqual(summary["tta_vote_sweep"]["1"]["capped"]["micro_recall"], 2 / 3)
+
+
+@unittest.skipUnless(HAS_SCIPY, "scipy required")
+class NucleusCredit(unittest.TestCase):
+    def test_each_nucleus_gets_its_own_sign(self):
+        from nucleus_rl.nunext.grpo import nucleus_credit
+        from nucleus_rl.nunext.matching import match_points
+        match = match_points([[5, 5], [50, 50], [90, 90]], [[5, 5], [91, 90]], 12)   # TP, FP, TP
+        credit = nucleus_credit(13, True, match, 4, 0.5)                              # 3 x 4 tokens + end
+        np.testing.assert_allclose(credit, [0.5] * 4 + [-0.5] * 4 + [0.5] * 4 + [0.0])
+        self.assertFalse(nucleus_credit(13, False, match, 4, 0.5).any())
+        self.assertFalse(nucleus_credit(13, True, match, 4, 0.0).any())
+
+    def test_box_iou_scales_matched_nuclei(self):
+        from nucleus_rl.nunext.grpo import nucleus_credit
+        from nucleus_rl.nunext.matching import match_points
+        match = match_points([[5, 5], [50, 50]], [[5, 5]], 12)
+        credit = nucleus_credit(9, True, match, 4, 1.0, [(0, 0, 10, 10), (45, 45, 55, 55)], [(0, 0, 10, 20)])
+        np.testing.assert_allclose(credit, [0.5] * 4 + [-1.0] * 4 + [0.0])
+        with self.assertRaises(ValueError):
+            nucleus_credit(5, True, match, 4, 1.0)                                    # 2 nuclei need 8 tokens
+
+    def test_point_model_tokens(self):
+        from nucleus_rl.nunext.grpo import nucleus_credit
+        from nucleus_rl.nunext.matching import match_points
+        match = match_points([[5, 5], [50, 50]], [[50, 51]], 12)                       # FP, TP
+        np.testing.assert_allclose(nucleus_credit(5, True, match, 2, 1.0), [-1, -1, 1, 1, 0])
+
 class CommandLines(unittest.TestCase):
     def test_parsers_build(self):
         from nucleus_rl.nunext import grpo, sft
