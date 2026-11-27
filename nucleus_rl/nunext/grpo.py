@@ -194,8 +194,8 @@ def validate(args):
         raise ValueError("--pq-weight must be in [0, 1]")
     if args.pq_weight and not (args.box_tokens and args.sam_checkpoint):
         raise ValueError("--pq-weight needs a box-token model (--box-tokens) and --sam-checkpoint")
-    if args.image_size % 28:
-        raise ValueError("--image-size must be a multiple of 28")
+    if args.image_size <= 0:
+        raise ValueError("--image-size must be positive (a multiple of the model's patch x merge, checked on load)")
     if Path(args.output).exists() and any(Path(args.output).iterdir()):
         raise FileExistsError(f"{args.output} is not empty; use a new output directory")
 
@@ -207,7 +207,7 @@ def run(args):
     from nucleus_rl.nunext.coords import bins_to_boxes
     from nucleus_rl.nunext.data import epoch_order, load_example, read_manifests
     from nucleus_rl.nunext.evaluate import evaluate, score_completion
-    from nucleus_rl.nunext.modeling import (coordinate_first_id, end_ids, finite_or_raise, generate, load_policy,
+    from nucleus_rl.nunext.modeling import (check_image_size, coordinate_first_id, end_ids, finite_or_raise, generate, load_policy,
                                             rollout_batch, token_logprobs)
     from nucleus_rl.nunext.sft import save
 
@@ -222,6 +222,12 @@ def run(args):
     policy, processor, _ = load_policy(args.init_model, "main", dtype="float32")
     reference, _, _ = load_policy(args.init_model, "main", dtype="bfloat16", trainable=False)
     first_id = coordinate_first_id(processor.tokenizer, args.bins)
+    check_image_size(processor, args.image_size)
+    from nucleus_rl.nunext.sft import read_model_meta
+    trained = read_model_meta(args.init_model)
+    meta = {**trained, "bins": args.bins, "image_size": args.image_size, "box_tokens": args.box_tokens}
+    if trained.get("image_size") not in (None, args.image_size):
+        raise ValueError(f"--image-size {args.image_size} differs from the SFT model's {trained['image_size']}")
     stop_ids = end_ids(processor, policy)
     segmenter = None
     if args.pq_weight:
@@ -365,12 +371,12 @@ def run(args):
             history["evaluations"].append({"step": step, **summary})
             print(f"eval step {step}", json.dumps(summary), flush=True)
         if args.save_every and step % args.save_every == 0 and step < args.max_steps:
-            save(policy, processor, output / "checkpoints" / f"step-{step}")
+            save(policy, processor, output / "checkpoints" / f"step-{step}", meta)
 
     history.update(completed_steps=step, stopped_early=stopped_early,
                    training_minutes=round((time.time() - started) / 60, 1))
     if not args.skip_save:
-        save(policy, processor, output / "model")
+        save(policy, processor, output / "model", meta)
     history["after"] = evaluate(policy, processor, validation, output=output / "eval-final", **eval_kwargs)
     print("final", json.dumps(history["after"]), flush=True)
     (output / "summary.json").write_text(json.dumps(history, indent=2) + "\n")

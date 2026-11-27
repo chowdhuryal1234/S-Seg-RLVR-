@@ -105,7 +105,7 @@ model = nx.ensure_run_model(dbx.remote("runs", BOX_RUN))
 tta_local, tta_remote = dbx.new_run_dirs(f"nunext-eval-tta-{BOX_RUN.replace('nunext-sft-', '')}")
 launcher = ["-m", "nucleus_rl.nunext.launch", "--nproc", str(GPUS), "--"] if GPUS > 1 else []
 argv = [*launcher, "-m", "nucleus_rl.nunext.evaluate", "--model", model, "--output", tta_local, *manifest_args,
-        "--bins", str(nx.SFT_SETTINGS["bins"]), "--image-size", str(nx.SFT_SETTINGS["image_size"]),
+        "--bins", str(nx.SFT_SETTINGS["bins"]), "--image-size", str(nx.model_image_size(model)),
         "--radius", str(nx.SFT_SETTINGS["radius"]), "--max-new-tokens", str(MAX_NEW_TOKENS),
         "--batch-size", str(BATCH_SIZE), "--box-tokens", "--tta", "d4", "--merge-radius", str(MERGE_RADIUS)]
 if LIMIT:

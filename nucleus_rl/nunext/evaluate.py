@@ -200,11 +200,16 @@ def main(argv=None):
     if not 1 <= args.min_votes <= 8:
         parser.error("--min-votes must be in 1..8")
     from nucleus_rl.nunext import dist
-    from nucleus_rl.nunext.modeling import coordinate_first_id, load_policy
+    from nucleus_rl.nunext.modeling import check_image_size, coordinate_first_id, load_policy
 
     device = dist.setup()   # sharded across GPUs when started by nucleus_rl.nunext.launch
     model, processor, _ = load_policy(args.model, "main", dtype="bfloat16", device=device, trainable=False)
     first_id = coordinate_first_id(processor.tokenizer, args.bins)
+    check_image_size(processor, args.image_size)
+    from nucleus_rl.nunext.sft import read_model_meta
+    trained = read_model_meta(args.model)
+    if trained.get("image_size") not in (None, args.image_size):
+        raise ValueError(f"--image-size {args.image_size} differs from the {trained['image_size']} the model was trained at")
     rows = read_manifests(args.manifest, args.limit)
     summary = evaluate(model, processor, rows, first_id=first_id, bins=args.bins, image_size=args.image_size,
                        radius=args.radius, batch_size=args.batch_size, max_new_tokens=args.max_new_tokens,

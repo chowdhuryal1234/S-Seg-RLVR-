@@ -45,7 +45,7 @@ local, remote = dbx.new_run_dirs("nunext-eval-" + RUN.rstrip("/").split("/")[-1]
 launcher = ["-m", "nucleus_rl.nunext.launch", "--nproc", str(GPUS), "--"] if GPUS > 1 else []
 argv = [*launcher, "-m", "nucleus_rl.nunext.evaluate", "--model", model, "--output", local,
         *[a for m in nx.manifests(nx.VALIDATION_FOLDS) for a in ("--manifest", m)],
-        "--bins", str(nx.SFT_SETTINGS["bins"]), "--image-size", str(nx.SFT_SETTINGS["image_size"]),
+        "--bins", str(nx.SFT_SETTINGS["bins"]), "--image-size", str(nx.model_image_size(model)),
         "--radius", str(nx.SFT_SETTINGS["radius"]), "--max-new-tokens", str(MAX_NEW_TOKENS)]
 if LIMIT:
     argv += ["--limit", str(LIMIT)]

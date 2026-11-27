@@ -32,6 +32,8 @@ def build_parser():
     p.add_argument("--max-steps", type=int, help="Optimizer steps; overrides --epochs")
     p.add_argument("--gradient-accumulation", type=int, default=16, help="Per rank; effective batch = this x GPUs")
     p.add_argument("--learning-rate", type=float, default=1e-5)
+    p.add_argument("--shard-optimizer", action="store_true",
+                   help="Multi-GPU: split the AdamW state across ranks (ZeRO-1); needed for ~4B+ models on 80 GB")
     p.add_argument("--embedding-lr-scale", type=float, default=10.0,
                    help="Learning-rate multiplier for the (tied) token embedding / output head, which hold the new tokens")
     p.add_argument("--coord-init", choices=("digits", "mean"), default="digits",
@@ -61,8 +63,8 @@ def build_parser():
 
 
 def validate(args):
-    if args.image_size % 28:
-        raise ValueError("--image-size must be a multiple of 28 (Qwen2.5-VL patch 14 x merge 2)")
+    if args.image_size <= 0:
+        raise ValueError("--image-size must be positive (a multiple of the model's patch x merge, checked on load)")
     if args.bins < 2 or args.sigma < 0 or args.gradient_accumulation < 1 or args.learning_rate <= 0:
         raise ValueError("Invalid bins, sigma, accumulation or learning rate")
     if not 0 <= args.warmup_ratio < 1 or args.radius <= 0:
@@ -91,8 +93,8 @@ def run(args):
     from nucleus_rl.nunext import dist
     from nucleus_rl.nunext.data import epoch_order, load_example, read_manifests
     from nucleus_rl.nunext.evaluate import evaluate
-    from nucleus_rl.nunext.modeling import (completion_logits, encode_training_example, finite_or_raise,
-                                            gaussian_targets, load_policy, soft_label_loss)
+    from nucleus_rl.nunext.modeling import (check_image_size, completion_logits, encode_training_example,
+                                            finite_or_raise, gaussian_targets, load_policy, soft_label_loss)
 
     device = dist.setup()
     world, rank, main = dist.world_size(), dist.rank(), dist.is_main()
@@ -109,6 +111,7 @@ def run(args):
     model, processor, first_id = load_policy(args.model, args.revision, bins=args.bins, dtype="float32",
                                              device=device, train_merger=args.train_merger, coord_init=args.coord_init,
                                              freeze_vision=not args.train_vision)
+    check_image_size(processor, args.image_size)
     dist.broadcast_parameters(model)
     kernel = gaussian_targets(args.bins, args.sigma, device=model.device)
     trainable = [p for p in model.parameters() if p.requires_grad]
@@ -117,8 +120,14 @@ def run(args):
     embedding_ids = {id(m.weight) for m in (model.get_input_embeddings(), model.get_output_embeddings())}
     groups = [{"params": [p for p in trainable if id(p) not in embedding_ids], "scale": 1.0},
               {"params": [p for p in trainable if id(p) in embedding_ids], "scale": args.embedding_lr_scale}]
-    optimizer = torch.optim.AdamW([g for g in groups if g["params"]], lr=args.learning_rate,
-                                  weight_decay=args.weight_decay, betas=(0.9, 0.999), eps=1e-8)
+    adam = dict(lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.999), eps=1e-8)
+    if args.shard_optimizer and world > 1:
+        # Gradients are still averaged on every rank (dist.average_gradients); each rank then updates its shard of
+        # the parameters with its shard of the Adam state and broadcasts it, so weights stay identical.
+        from torch.distributed.optim import ZeroRedundancyOptimizer
+        optimizer = ZeroRedundancyOptimizer([g for g in groups if g["params"]], optimizer_class=torch.optim.AdamW, **adam)
+    else:
+        optimizer = torch.optim.AdamW([g for g in groups if g["params"]], **adam)
     per_step = args.gradient_accumulation * world
     total = args.max_steps or max(1, int(args.epochs * len(train) / per_step))
     warmup = max(1, int(args.warmup_ratio * total))
@@ -176,12 +185,12 @@ def run(args):
                 print(f"eval step {step}", json.dumps(summary), flush=True)
             model.train()
         if args.save_every and step % args.save_every == 0 and step < total:
-            save(model, processor, output / "checkpoints" / f"step-{step}")
+            save(model, processor, output / "checkpoints" / f"step-{step}", model_meta(args))
 
     history.update(completed_steps=step, stopped_early=stopped_early,
                    training_minutes=round((time.time() - started) / 60, 1))
     if not args.skip_save:
-        save(model, processor, output / "model")
+        save(model, processor, output / "model", model_meta(args))
     history["after"] = evaluate(model, processor, validation, output=output / "eval-final", **eval_kwargs)
     if main:
         print("final", json.dumps(history["after"]), flush=True)
@@ -189,7 +198,22 @@ def run(args):
     dist.teardown()
 
 
-def save(model, processor, path: Path):
+META_FILE = "nunext.json"
+
+
+def model_meta(args) -> dict:
+    """What later steps need to use a saved model as trained (written beside it as nunext.json)."""
+    return {"bins": args.bins, "image_size": args.image_size, "box_tokens": bool(getattr(args, "box_tokens", False)),
+            "base_model": getattr(args, "model", None)}
+
+
+def read_model_meta(path) -> dict:
+    """nunext.json of a saved model folder ({} for models saved before it existed)."""
+    meta = Path(path) / META_FILE
+    return json.loads(meta.read_text()) if meta.is_file() else {}
+
+
+def save(model, processor, path: Path, meta: dict | None = None):
     """Rank 0 writes; other ranks wait so nobody reads a half-written model."""
     from nucleus_rl.nunext import dist
 
@@ -210,6 +234,8 @@ def save(model, processor, path: Path):
     model.config.use_cache = True
     model.save_pretrained(path, state_dict=state, safe_serialization=True, max_shard_size="2GB")
     processor.save_pretrained(path)
+    if meta:
+        (path / META_FILE).write_text(json.dumps(meta, indent=2) + "\n")
     model.config.use_cache = False
     del copies, state
     dist.barrier()

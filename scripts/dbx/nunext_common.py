@@ -18,6 +18,19 @@ import dbx_common as dbx
 
 MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 REVISION = "66285546d2b821cf421d4f5eb2576359d3770cd3"   # Hugging Face main on 2025-04-06
+# Base models for SFT. image_size keeps about 8 original px per visual token: 896 = 32 x 28 px tokens for
+# Qwen2.5-VL (patch 14 x merge 2), 1024 = 32 x 32 px tokens for Qwen3-VL / Qwen3.5 (patch 16 x merge 2).
+# The ~4.4-4.7B models need the AdamW state sharded over the 8 GPUs (ZeRO-1) to fit full fine-tuning on 80 GB.
+BASE_MODELS = {
+    "qwen2.5-vl-3b": {"repo": MODEL, "revision": REVISION, "image_size": 896},
+    "qwen3-vl-4b": {"repo": "Qwen/Qwen3-VL-4B-Instruct", "revision": "ebb281ec70b05090aa6165b016eac8ec08e71b17",
+                    "image_size": 1024, "shard_optimizer": True},
+    # Hybrid Gated-DeltaNet / full attention. Without flash-linear-attention and causal-conv1d installed,
+    # transformers falls back to a much slower pure-torch path for the linear-attention layers.
+    "qwen3.5-4b": {"repo": "Qwen/Qwen3.5-4B", "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+                   "image_size": 1024, "shard_optimizer": True,
+                   "fast_kernels": ["flash-linear-attention", "causal-conv1d"]},
+}
 PANNUKE_URL = "https://warwick.ac.uk/fac/cross_fac/tia/data/pannuke/fold_{}.zip"
 # Hugging Face copy of the official folds (parquet). Checked against the Warwick fold 3: identical images,
 # nucleus counts, centroids and classes after conversion.
@@ -282,10 +295,17 @@ def ensure_dataset() -> dict:
     raise RuntimeError(f"{missing} images still missing after a fresh download ({free:.1f} GB free on {out.parent})")
 
 
-def ensure_base_model() -> str:
-    """Local path of the pinned Qwen2.5-VL-3B snapshot."""
-    info = dbx.ensure_model(MODEL, REVISION)
+def ensure_base_model(name: str = "qwen2.5-vl-3b") -> str:
+    """Local path of a pinned base-model snapshot (a key of BASE_MODELS)."""
+    base = BASE_MODELS[name]
+    info = dbx.ensure_model(base["repo"], base["revision"])
     return info["path"]
+
+
+def model_image_size(model_path, default: int = 896) -> int:
+    """Input size a saved NuNext model was trained at (its nunext.json; default for older models)."""
+    meta = Path(model_path) / "nunext.json"
+    return json.loads(meta.read_text()).get("image_size", default) if meta.is_file() else default
 
 
 def run_parallel(jobs: list[tuple[list, Path, str]], gpus: int) -> dict:

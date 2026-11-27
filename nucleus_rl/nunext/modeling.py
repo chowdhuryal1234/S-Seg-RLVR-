@@ -23,6 +23,19 @@ def add_coordinate_tokens(tokenizer, bins: int) -> int:
     return ids[0]
 
 
+def vision_unit(processor) -> int:
+    """Pixels per visual token side: patch size x spatial merge (28 for Qwen2.5-VL, 32 for Qwen3-VL / Qwen3.5)."""
+    image_processor = processor.image_processor
+    return int(getattr(image_processor, "patch_size", 14)) * int(getattr(image_processor, "merge_size", 2))
+
+
+def check_image_size(processor, image_size: int) -> None:
+    unit = vision_unit(processor)
+    if image_size % unit:
+        raise ValueError(f"--image-size must be a multiple of {unit} for this model (patch x merge); "
+                         f"e.g. {image_size // unit * unit} or {(image_size // unit + 1) * unit}")
+
+
 def coordinate_first_id(tokenizer, bins: int) -> int:
     """Id of bin 0 in a tokenizer that already contains the coordinate tokens."""
     tokens = token_strings(bins)

@@ -724,6 +724,28 @@ class NucleusCredit(unittest.TestCase):
         match = match_points([[5, 5], [50, 50]], [[50, 51]], 12)                       # FP, TP
         np.testing.assert_allclose(nucleus_credit(5, True, match, 2, 1.0), [-1, -1, 1, 1, 0])
 
+
+class BaseModelHelpers(unittest.TestCase):
+    def test_image_size_follows_patch_and_merge(self):
+        from types import SimpleNamespace
+        from nucleus_rl.nunext.modeling import check_image_size, vision_unit
+        qwen25 = SimpleNamespace(image_processor=SimpleNamespace(patch_size=14, merge_size=2))
+        qwen3 = SimpleNamespace(image_processor=SimpleNamespace(patch_size=16, merge_size=2))
+        self.assertEqual((vision_unit(qwen25), vision_unit(qwen3)), (28, 32))
+        check_image_size(qwen25, 896)
+        check_image_size(qwen3, 1024)
+        with self.assertRaisesRegex(ValueError, "multiple of 32"):
+            check_image_size(qwen3, 900)
+
+    def test_model_meta_round_trip(self):
+        from types import SimpleNamespace
+        from nucleus_rl.nunext.sft import META_FILE, model_meta, read_model_meta
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(read_model_meta(directory), {})
+            meta = model_meta(SimpleNamespace(bins=256, image_size=1024, box_tokens=True, model="Qwen/Qwen3-VL-4B-Instruct"))
+            (Path(directory) / META_FILE).write_text(json.dumps(meta))
+            self.assertEqual(read_model_meta(directory)["image_size"], 1024)
+
 class CommandLines(unittest.TestCase):
     def test_parsers_build(self):
         from nucleus_rl.nunext import grpo, sft

@@ -73,7 +73,8 @@ print("init model:", sft_run)
 
 
 def argv(arm, output, canary=False, seed=None):
-    settings = {**nx.GRPO_SETTINGS, **SETTINGS, **nx.GRPO_ARMS[arm], **(nx.GRPO_CANARY if canary else {})}
+    settings = {**nx.GRPO_SETTINGS, "image_size": nx.model_image_size(init), **SETTINGS, **nx.GRPO_ARMS[arm],
+                **(nx.GRPO_CANARY if canary else {})}
     if seed is not None:
         settings["seed"] = seed
     return ["-m", "nucleus_rl.nunext.grpo", "--init-model", init, "--output", output,

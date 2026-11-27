@@ -47,9 +47,10 @@ import dbx_common as dbx
 dbx.configure_environment()
 import nunext_common as nx
 
-STAGES = ["main"]      # Drop "canary" once it has passed here.
+STAGES = ["canary", "main"]   # The canary (20 steps, 64 images) checks memory and speed of a new base model.
+BASE_MODEL = "qwen3-vl-4b"     # Key of nx.BASE_MODELS: "qwen2.5-vl-3b" (all runs so far), "qwen3-vl-4b", "qwen3.5-4b"
 ARMS = ["nsft-box"]
-SETTINGS = {"image_size": 896, "train_vision": True, "epochs": 10, "eval_every": 500}
+SETTINGS = {"train_vision": True, "epochs": 10, "eval_every": 500}   # image_size comes from BASE_MODELS
 
 EFFECTIVE_BATCH = 16           # Images per optimizer step across all GPUs
 
@@ -57,12 +58,20 @@ import torch
 GPUS = torch.cuda.device_count()
 print("visible GPUs:", GPUS, [torch.cuda.get_device_name(i) for i in range(GPUS)])
 nx.ensure_dataset()
-base = nx.ensure_base_model()
-print("model:", base)
+BASE = nx.BASE_MODELS[BASE_MODEL]
+for package in BASE.get("fast_kernels", []):   # optional CUDA kernels (Qwen3.5); training also runs without them
+    import subprocess
+    result = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", package],
+                            capture_output=True, text=True)
+    print(package, "installed" if result.returncode == 0 else f"not installed (slow fallback): {result.stderr[-300:]}")
+base = nx.ensure_base_model(BASE_MODEL)
+print("model:", BASE_MODEL, base)
+TAG = "" if BASE_MODEL == "qwen2.5-vl-3b" else f"-{BASE_MODEL}"   # run names keep their old form for the 3B
 
 
 def argv(arm, output, canary=False):
-    settings = {**nx.SFT_SETTINGS, **SETTINGS, **nx.SFT_ARMS[arm]}
+    settings = {**nx.SFT_SETTINGS, "image_size": BASE["image_size"], "shard_optimizer": BASE.get("shard_optimizer", False),
+                **SETTINGS, **nx.SFT_ARMS[arm]}
     gpus = GPUS if GPUS > 1 else 1
     settings["gradient_accumulation"] = max(1, EFFECTIVE_BATCH // gpus)
     if canary:
@@ -88,8 +97,8 @@ def show(local):
 # COMMAND ----------
 
 if "canary" in STAGES:
-    local, remote = dbx.new_run_dirs("nunext-sft-canary")
-    dbx.run_cli(argv("nsft", local, canary=True), local, remote)
+    local, remote = dbx.new_run_dirs(f"nunext-sft-canary{TAG}")
+    dbx.run_cli(argv(ARMS[0], local, canary=True), local, remote)
     summary = show(local)
     assert summary["completed_steps"] == nx.SFT_CANARY["max_steps"], "canary did not finish its steps"
     assert all(entry["loss"] == entry["loss"] for entry in summary["losses"]), "non-finite loss"
@@ -100,10 +109,10 @@ if "canary" in STAGES:
 runs = {}
 if "main" in STAGES:
     for arm in ARMS:
-        local, remote = dbx.new_run_dirs(f"nunext-sft-{arm}")
+        local, remote = dbx.new_run_dirs(f"nunext-sft-{arm}{TAG}")
         dbx.run_cli(argv(arm, local), local, remote)
         show(local)
-        runs[arm] = remote
+        runs[f"{arm}{TAG}"] = remote
     index = {**dbx.read_json_remote(dbx.remote("runs", "nunext-sft-latest.json")), **runs}
     dbx.volume().write_text(dbx.remote("runs", "nunext-sft-latest.json"), json.dumps(index, indent=2))
     print(json.dumps(index, indent=2))
