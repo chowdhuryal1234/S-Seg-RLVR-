@@ -191,15 +191,11 @@ def masks_to_instances(
     return result
 
 
-def instance_metrics(pred_instances: Any, gt_instances: Any) -> dict[str, float | int]:
-    """Class-agnostic PQ at strict IoU > 0.5, plus count/detection metrics.
+def instance_ious(pred_instances: Any, gt_instances: Any) -> np.ndarray:
+    """Mask IoU of every predicted instance (rows) with every GT instance (columns).
 
-    Counts use unique positive IDs, not connected foreground components.
-    Disjoint instance maps guarantee qualifying IoU > 0.5 matches are one-to-one,
-    so no assignment solver is needed. Count error is the absolute difference.
-    Both empty -> PQ/DQ/SQ/precision/recall=1. Nonempty GT and no predictions ->
-    all five are 0. Empty GT with predictions -> PQ/DQ/SQ/precision=0, recall=1
-    (no ground-truth objects were missed); false positives remain in fp/count_error.
+    Rows and columns follow ascending positive IDs; background is left out. This is
+    the matrix instance_metrics matches on.
     """
     pred, gt = _paired_labels(pred_instances, gt_instances)
     pred_ids, pred_inverse, pred_areas = np.unique(pred, return_inverse=True, return_counts=True)
@@ -210,10 +206,23 @@ def instance_metrics(pred_instances: Any, gt_instances: Any) -> dict[str, float 
     ).reshape(len(pred_ids), len(gt_ids))
     union = pred_areas[:, None] + gt_areas[None, :] - intersections
     ious = np.divide(intersections, union, out=np.zeros_like(union, dtype=float), where=union > 0)
-    ious = ious[np.ix_(pred_ids > 0, gt_ids > 0)]
+    return ious[np.ix_(pred_ids > 0, gt_ids > 0)]
+
+
+def instance_metrics(pred_instances: Any, gt_instances: Any) -> dict[str, float | int]:
+    """Class-agnostic PQ at strict IoU > 0.5, plus count/detection metrics.
+
+    Counts use unique positive IDs, not connected foreground components.
+    Disjoint instance maps guarantee qualifying IoU > 0.5 matches are one-to-one,
+    so no assignment solver is needed. Count error is the absolute difference.
+    Both empty -> PQ/DQ/SQ/precision/recall=1. Nonempty GT and no predictions ->
+    all five are 0. Empty GT with predictions -> PQ/DQ/SQ/precision=0, recall=1
+    (no ground-truth objects were missed); false positives remain in fp/count_error.
+    """
+    ious = instance_ious(pred_instances, gt_instances)
     qualifying = ious > 0.5
     tp = int(qualifying.sum())
-    pred_count, gt_count = int((pred_ids > 0).sum()), int((gt_ids > 0).sum())
+    pred_count, gt_count = ious.shape
     fp, fn = pred_count - tp, gt_count - tp
     denominator = tp + 0.5 * fp + 0.5 * fn
     both_empty = pred_count == gt_count == 0
