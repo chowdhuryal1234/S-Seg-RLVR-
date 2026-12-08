@@ -16,6 +16,15 @@ group-normalized advantages do not see. An extra box therefore pays off when its
 chance of a match exceeds about lambda / (IoU + lambda); unlike PQ, a missed
 nucleus costs nothing beyond the credit it did not earn, and a valid empty answer
 scores lambda*M / (G + lambda*M), never below a box-filled answer that is all wrong.
+
+Near-miss forgiveness (``obj_forgive_iou`` = t, off by default) changes only obj.
+After the IoU > 0.5 matching, unmatched predictions and still-unmatched GT nuclei
+are paired one-to-one, greedily by mask IoU, among pairs with IoU >= t, i.e. up to
+and including 0.5, which is not a match. A paired prediction is not a false
+positive and earns nothing. A duplicate box on a matched nucleus, or a second near
+miss on one nucleus, still costs lambda. The forgiven counts (OBJ_FORGIVEN_KEYS:
+total, IoU below 0.4, IoU 0.4 and up) are then added to the components dict; they
+are diagnostics, not reward components.
 """
 from __future__ import annotations
 
@@ -25,12 +34,15 @@ from typing import Any, Iterable, Mapping, Sequence
 import numpy as np
 
 from nucleus_rl.ablation_metrics import duplicate_metrics
-from nucleus_rl.rewards import foreground_iou, instance_metrics
+from nucleus_rl.rewards import foreground_iou, instance_ious, instance_metrics
 
 COMPONENTS = ("format", "fg_iou", "pq", "count", "separation", "wpq", "obj")
 PQ_ERROR_WEIGHT = 0.5  # the FP and FN weight inside standard PQ
 OBJ_FP_WEIGHT = 0.5  # default lambda of the obj reward
 OBJ_CAP = 8  # default M of the obj reward (the runner passes --max-objects)
+MATCH_IOU = 0.5  # instance_metrics matches at IoU > 0.5
+OBJ_FORGIVEN_SPLIT = 0.4  # the forgiven counts are split into IoU [t, 0.4) and [0.4, 0.5]
+OBJ_FORGIVEN_KEYS = ("obj_forgiven", "obj_forgiven_iou_lt40", "obj_forgiven_iou_ge40")
 
 
 def parse_reward_spec(spec: str) -> dict[str, float]:
@@ -102,52 +114,95 @@ def weighted_pq(metrics: Mapping[str, Any], fp_weight: float = PQ_ERROR_WEIGHT,
     return float(metrics["pq"]) * (standard / weighted)
 
 
-def check_obj_settings(fp_weight: float, cap: int) -> None:
+def check_obj_settings(fp_weight: float, cap: int, forgive_iou: float | None = None) -> None:
     if isinstance(fp_weight, bool) or not math.isfinite(fp_weight) or fp_weight <= 0:
         raise ValueError(f"obj FP weight (lambda) must be finite and positive: {fp_weight!r}")
     if isinstance(cap, bool) or int(cap) != cap or cap < 1:
         raise ValueError(f"obj object cap must be a positive integer: {cap!r}")
+    if forgive_iou is not None and (isinstance(forgive_iou, bool) or not 0 < forgive_iou < MATCH_IOU):
+        raise ValueError(f"obj forgiveness IoU must lie in (0, {MATCH_IOU}): {forgive_iou!r}")
 
 
-def object_credit(metrics: Mapping[str, Any], fp_weight: float = OBJ_FP_WEIGHT, cap: int = OBJ_CAP) -> float:
-    """(sum matched IoU - lambda*min(FP, M) + lambda*M) / (G + lambda*M), in [0, 1]."""
+def forgiven_near_misses(ious: Any, threshold: float) -> list[float]:
+    """IoUs of the near misses obj forgives, paired greedily one-to-one, highest IoU first.
+
+    ``ious`` is instance_ious (predictions x GT). Rows and columns in an IoU > 0.5 match
+    are out; any other pair with IoU >= threshold may pair. Each row and column pairs at
+    most once, so one nucleus forgives one box. Ties go to the lower row, then column.
+    """
+    ious = np.asarray(ious, dtype=float)
+    matched = ious > MATCH_IOU
+    candidates = (ious >= threshold) & ~matched.any(axis=1)[:, None] & ~matched.any(axis=0)[None, :]
+    rows, cols = np.nonzero(candidates)
+    used_rows, used_cols, forgiven = set(), set(), []
+    for index in np.argsort(-ious[rows, cols], kind="stable"):
+        row, col = int(rows[index]), int(cols[index])
+        if row not in used_rows and col not in used_cols:
+            used_rows.add(row)
+            used_cols.add(col)
+            forgiven.append(float(ious[row, col]))
+    return forgiven
+
+
+def forgiven_counts(forgiven: Sequence[float]) -> dict[str, int]:
+    """Forgiven near misses in total and by IoU band, keyed by OBJ_FORGIVEN_KEYS."""
+    low = int(sum(iou < OBJ_FORGIVEN_SPLIT for iou in forgiven))
+    return dict(zip(OBJ_FORGIVEN_KEYS, (len(forgiven), low, len(forgiven) - low)))
+
+
+def object_credit(metrics: Mapping[str, Any], fp_weight: float = OBJ_FP_WEIGHT, cap: int = OBJ_CAP,
+                  forgiven: int = 0) -> float:
+    """(sum matched IoU - lambda*min(FP - forgiven, M) + lambda*M) / (G + lambda*M), in [0, 1].
+
+    ``forgiven`` near misses (forgiven_near_misses) leave the FP count; being unmatched, they earn no IoU.
+    """
     check_obj_settings(fp_weight, cap)
     tp, fp, fn = metrics["tp"], metrics["fp"], metrics["fn"]
+    if isinstance(forgiven, bool) or int(forgiven) != forgiven or not 0 <= forgiven <= fp:
+        raise ValueError(f"Forgiven near misses must be an integer from 0 to FP={fp}: {forgiven!r}")
     standard = tp + PQ_ERROR_WEIGHT * fp + PQ_ERROR_WEIGHT * fn
     matched_iou = float(metrics["pq"]) * standard if standard else 0.0
     offset = fp_weight * cap
-    return (matched_iou - fp_weight * min(fp, cap) + offset) / (metrics["gt_count"] + offset)
+    return (matched_iou - fp_weight * min(fp - forgiven, cap) + offset) / (metrics["gt_count"] + offset)
 
 
 def reward_components(valid: bool, object_count: int, instances: Any, raw_masks: Any,
                       reference: Any, wpq_fp_weight: float = PQ_ERROR_WEIGHT,
                       wpq_fn_weight: float = PQ_ERROR_WEIGHT, obj_fp_weight: float = OBJ_FP_WEIGHT,
-                      obj_cap: int = OBJ_CAP) -> dict[str, float]:
+                      obj_cap: int = OBJ_CAP, obj_forgive_iou: float | None = None) -> dict[str, float]:
     """All components for one completion. Invalid answers earn nothing; a valid empty answer
-    earns only format and the obj credit of an answer with no boxes."""
+    earns only format and the obj credit of an answer with no boxes. With obj_forgive_iou set,
+    obj forgives near misses and the dict also holds the forgiven counts (zero without boxes)."""
     check_wpq_weights(wpq_fp_weight, wpq_fn_weight)
-    check_obj_settings(obj_fp_weight, obj_cap)
+    check_obj_settings(obj_fp_weight, obj_cap, obj_forgive_iou)
     if not valid or object_count == 0:
         out = {name: (1.0 if name == "format" and valid else 0.0) for name in COMPONENTS}
         if valid:
             gt_count = int(np.count_nonzero(np.unique(np.asarray(reference))))
             out["obj"] = object_credit({"tp": 0, "fp": 0, "fn": gt_count, "pq": 0.0, "gt_count": gt_count},
                                        obj_fp_weight, obj_cap)
+        if obj_forgive_iou is not None:
+            out.update(forgiven_counts([]))
         return out
     metrics = instance_metrics(instances, reference)
+    forgiven = ([] if obj_forgive_iou is None
+                else forgiven_near_misses(instance_ious(instances, reference), obj_forgive_iou))
     duplicates = duplicate_metrics(raw_masks, reference)["same_gt_duplicate_count"]
     mistakes = duplicates + merge_extras(raw_masks, reference)
     raw_count = max(len(np.asarray(raw_masks)), 1)
     gt_count = metrics["gt_count"]
-    return {
+    out = {
         "format": 1.0,
         "fg_iou": float(foreground_iou(instances, reference)),
         "pq": float(metrics["pq"]),
         "count": 1.0 - min(abs(metrics["pred_count"] - gt_count) / max(gt_count, 1), 1.0),
         "separation": max(0.0, 1.0 - mistakes / raw_count),
         "wpq": weighted_pq(metrics, wpq_fp_weight, wpq_fn_weight),
-        "obj": object_credit(metrics, obj_fp_weight, obj_cap),
+        "obj": object_credit(metrics, obj_fp_weight, obj_cap, len(forgiven)),
     }
+    if obj_forgive_iou is not None:
+        out.update(forgiven_counts(forgiven))
+    return out
 
 
 def total_reward(components: Mapping[str, float], weights: Mapping[str, float]) -> float:

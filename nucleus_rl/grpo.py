@@ -51,6 +51,10 @@ def build_parser():
                         help="False-positive weight in the wpq reward denominator (0.5 = standard PQ)")
     parser.add_argument("--obj-fp-weight", type=float, default=0.5,
                         help="lambda of the obj reward: cost of one false positive against one matched IoU")
+    parser.add_argument("--obj-forgive-iou", type=float,
+                        help="Near-miss forgiveness for obj (off by default): after IoU > 0.5 matching, an unmatched "
+                             "box whose mask IoU with a still-unmatched GT nucleus is at least this (up to 0.5) is "
+                             "neither fined nor paid; greedy one-to-one. Forgiven counts join the logged components")
     parser.add_argument("--wpq-fn-weight", type=float, default=0.5,
                         help="False-negative weight in the wpq reward denominator (0.5 = standard PQ)")
     parser.add_argument("--group-size", type=int, default=8, help="Sampled answers per image")
@@ -125,7 +129,10 @@ def validate_args(args):
         raise ValueError("This runner is single-process, single-GPU")
     args.reward_weights = parse_reward_spec(args.reward)
     check_wpq_weights(args.wpq_fp_weight, args.wpq_fn_weight)
-    check_obj_settings(args.obj_fp_weight, args.max_objects)
+    forgive_iou = getattr(args, "obj_forgive_iou", None)
+    check_obj_settings(args.obj_fp_weight, args.max_objects, forgive_iou)
+    if forgive_iou is not None and not args.reward_weights.get("obj"):
+        raise ValueError("--obj-forgive-iou changes only the obj reward: give obj a positive weight in --reward")
     gt_members = getattr(args, "gt_members", 0)
     if gt_members < 0 or (gt_members and args.objective != "grpo"):
         raise ValueError("--gt-members must be >= 0 and needs --objective grpo")
@@ -315,7 +322,8 @@ def grpo_micro(policy, visual, processor, sam, row, transform, args, sampling, e
         components = reward_components(parsed.valid, len(objects), instances, raw, mask,
                                        wpq_fp_weight=args.wpq_fp_weight, wpq_fn_weight=args.wpq_fn_weight,
                                        obj_fp_weight=getattr(args, "obj_fp_weight", 0.5),
-                                       obj_cap=args.max_objects)
+                                       obj_cap=args.max_objects,
+                                       obj_forgive_iou=getattr(args, "obj_forgive_iou", None))
         record = {"text": text, "tokens": length, "finished": finished, "valid": parsed.valid,
                   "objects": len(objects), "gt": int(np.count_nonzero(np.unique(mask))),
                   "components": components, "reward": total_reward(components, args.reward_weights)}
